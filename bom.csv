@@ -1,7 +1,8 @@
 Part Name,Quantity,Unit Price,Total Price,Link
-20kg Servo Motor,12,12.00,144.00,https://shopee.sg
-ESP32 Dev Board,1,6.00,6.00,https://shopee.sg
-PCA9685 Servo Driver,1,3.50,3.50,https://shopee.sg
-DC-DC 300W 20A Buck Converter,1,8.00,8.00,https://shopee.sg
+20kg Servo Motor,12,12.00,144.00,PASTE_EXACT_SHOPEE_SERVO_https://shopee.sg/Ds-servo-Waterproof-Servo-DS3218-20KG-DS3225-25KG-DS3235-35KG-180-270-Degree-Metal-Gear-Digital-Servo-for-1-8-1-10-1-12-RC-Cars-Robotic-DIY-i.709476009.29909106875?extraParams=%7B%22display_model_id%22%3A251461841050%2C%22model_selection_logic%22%3A3%7D&image_ids=cn-11134207-7r98o-loose4rdf5gsa2
+ESP32 Dev Board,1,6.00,6.00,PASTE_EXACT_SHOPEE_ESP32_LINK_HERE
+PCA9685 Servo Driver,1,3.50,3.50,PASTE_EXACT_SHOPEE_PCA9685_LINK_HERE
+DC-DC 300W 20A Buck Converter,1,8.00,8.00,PASTE_EXACT_SHOPEE_BUCK_CONVERTER_LINK_HERE
 Shipping,1,0.00,0.00,https://shopee.sg
 Total,,,161.50,
+
