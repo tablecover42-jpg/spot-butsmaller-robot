@@ -1,1 +1,1076 @@
 
+#include <math.h>
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+
+Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver();
+Adafruit_MPU6050 mpu;
+
+int pinH[4] = {0, 3, 6, 9};
+int pinF[4] = {1, 13, 7, 12};
+int pinT[4] = {2, 14, 8, 11};
+
+constexpr int PULSE_MIN = 50;
+constexpr int PULSE_MAX = 1200;
+
+constexpr int SERVO_MIDDLE = 400;
+
+constexpr int OLD_SQUAT_F[4] = {380, 420, 460, 340};
+constexpr int OLD_SQUAT_T[4] = {265, 460, 188, 455};
+
+constexpr int SHIFT_F[4] = {
+  SERVO_MIDDLE - OLD_SQUAT_F[0], SERVO_MIDDLE - OLD_SQUAT_F[1],
+  SERVO_MIDDLE - OLD_SQUAT_F[2], SERVO_MIDDLE - OLD_SQUAT_F[3]
+};
+constexpr int SHIFT_T[4] = {
+  SERVO_MIDDLE - OLD_SQUAT_T[0], SERVO_MIDDLE - OLD_SQUAT_T[1],
+  SERVO_MIDDLE - OLD_SQUAT_T[2], SERVO_MIDDLE - OLD_SQUAT_T[3]
+};
+
+constexpr int SQUAT_TIBIA_EXTEND = 40;
+
+int squatF[4] = {336, 432, 352, 469};
+int squatT[4] = {
+  SERVO_MIDDLE + SQUAT_TIBIA_EXTEND,
+  SERVO_MIDDLE - SQUAT_TIBIA_EXTEND - 16,
+  SERVO_MIDDLE + SQUAT_TIBIA_EXTEND,
+  SERVO_MIDDLE - SQUAT_TIBIA_EXTEND
+};
+
+int deepSquatF[4] = {400, 400, 400, 405};
+int deepSquatT[4] = {400, 400, 400, 400};
+
+constexpr int TROT_SQUAT_FEMUR_EXTRA = 30;
+constexpr int TROT_SQUAT_TIBIA_EXTRA = 5;
+int trotSquatF[4] = {
+  squatF[0] - TROT_SQUAT_FEMUR_EXTRA,
+  squatF[1] + TROT_SQUAT_FEMUR_EXTRA,
+  squatF[2] - TROT_SQUAT_FEMUR_EXTRA,
+  squatF[3] + TROT_SQUAT_FEMUR_EXTRA
+};
+int trotSquatT[4] = {
+  squatT[0] + TROT_SQUAT_TIBIA_EXTRA,
+  squatT[1] - TROT_SQUAT_TIBIA_EXTRA,
+  squatT[2] + TROT_SQUAT_TIBIA_EXTRA,
+  squatT[3] - TROT_SQUAT_TIBIA_EXTRA
+};
+
+constexpr int STAND_F_ORIG[4] = {240, 540, 340, 460};
+constexpr int STAND_T_ORIG[4] = {389, 304, 350, 315};
+
+int standF[4] = {
+  STAND_F_ORIG[0] + SHIFT_F[0], STAND_F_ORIG[1] + SHIFT_F[1],
+  STAND_F_ORIG[2] + SHIFT_F[2], STAND_F_ORIG[3] + SHIFT_F[3]
+};
+int standT[4] = {
+  STAND_T_ORIG[0] + SHIFT_T[0], STAND_T_ORIG[1] + SHIFT_T[1],
+  STAND_T_ORIG[2] + SHIFT_T[2], STAND_T_ORIG[3] + SHIFT_T[3]
+};
+
+constexpr int SIT_STAND_EXTEND = 80;
+
+int sitStandF[4] = {
+  standF[0] - SIT_STAND_EXTEND - 48,
+  standF[1] + SIT_STAND_EXTEND + 380,
+  standF[2] - SIT_STAND_EXTEND,
+  standF[3] + SIT_STAND_EXTEND
+};
+int sitStandT[4] = {
+  standT[0] + SIT_STAND_EXTEND + 461,
+  standT[1] - SIT_STAND_EXTEND - 32,
+  standT[2] + SIT_STAND_EXTEND,
+  standT[3] - SIT_STAND_EXTEND
+};
+
+int halfStandF[4] = {330, 460, 340, 462};
+int halfStandT[4] = {462, 330, 481, 330};
+
+int curF[4] = {336, 432, 352, 469};
+int curT[4] = {
+  SERVO_MIDDLE + SQUAT_TIBIA_EXTEND,
+  SERVO_MIDDLE - SQUAT_TIBIA_EXTEND - 16,
+  SERVO_MIDDLE + SQUAT_TIBIA_EXTEND,
+  SERVO_MIDDLE - SQUAT_TIBIA_EXTEND
+};
+
+const float BAL_PITCH_GAIN = 4.0;
+const float BAL_ROLL_GAIN  = 4.0;
+const float BAL_TIBIA_GAIN = 1.2;
+const int BAL_FLIP_PITCH = +1;
+const int BAL_FLIP_ROLL  = -1;
+const int BAL_LIM_F[4] = {60, 60, 70, 60};
+const int BAL_LIM_T[4] = {50, 50, 60, 50};
+const float BAL_FILTER_ALPHA  = 0.10;
+const float BAL_IDLE_DEADBAND = 4.0;
+const unsigned long BAL_UPDATE_MS = 50;
+const int BAL_IDLE_THRESHOLD = 6;
+const int EXT_SIGN_F[4] = {-1, +1, -1, +1};
+const int EXT_SIGN_T[4] = {+1, -1, +1, -1};
+
+const float SWAY_AMPLITUDE_F = 15.0;
+const float SWAY_AMPLITUDE_T = 10.0;
+const float SWAY_FREQUENCY_HZ = 0.25;
+unsigned long swayStartTime = 0;
+bool swayInitialized = false;
+
+const float HIP_ROLL_GAIN = 2.5;
+const float HIP_DEADBAND  = 3.0;
+const int   HIP_LIMIT     = 60;
+const int   HIP_DIR_BR    = -1;
+int lastWrittenH[4] = {SERVO_MIDDLE, SERVO_MIDDLE, SERVO_MIDDLE, SERVO_MIDDLE};
+
+bool legLifted[4] = {false, false, false, false};
+volatile int pendingLegLift = -1;
+volatile int pendingLegWalk = -1;
+
+const int W_LIFT_T   = 50;
+const int W_REACH_F  = 50;
+const int W_EXTEND_T = 35;
+int walkLiftT[4] = {W_LIFT_T, W_LIFT_T, W_LIFT_T, W_LIFT_T + 20};
+
+const int W_LIFT_STEPS   = 8;   const int W_LIFT_MS   = 6;
+const int W_FEMUR_STEPS  = 10;  const int W_FEMUR_MS  = 6;
+const int W_EXTEND_STEPS = 8;   const int W_EXTEND_MS = 6;
+const int W_RETURN_STEPS = 10;  const int W_RETURN_MS = 6;
+
+const int WALK_SQUAT_STEPS      = 14;
+const int WALK_STAND_STEPS      = 10;
+const int WALK_FEMUR_BACK_STEPS = 4;
+const int WALK_FEMUR_OVERSHOOT  = 20;
+const int WALK_CYCLES           = 3;
+const int WALK_BR_FEMUR_EXTRA   = 35;   // extra clockwise femur lift for back right leg when walking
+
+// How far past standing the femur ends each step (about 10 degrees, tune this)
+const int WALK_FEMUR_BACK_PAST  = 25;
+
+// Walking backward: femur retract and femur past-standing are this fraction of the forward amounts
+const float WALK_BACK_SCALE = 0.5f;
+
+// Standing up: femurs and tibias move together, front legs first, back legs start this many steps later
+const int STAND_STEPS      = 35;
+const int STAND_BACK_DELAY = 8;
+
+// Per-leg stride multiplier (FL, FR, BL, BR). Raise the right legs if it drifts right, lower them if it drifts left.
+const float WALK_STRIDE_SCALE[4] = {1.0, 1.3, 1.0, 1.3};
+
+// While turning, the inside legs (left legs when turning left, right legs when turning right) use this fraction of their normal step
+const float TURN_INNER_SCALE = 0.4;
+
+const int JOY_DEADZONE = 30;
+volatile int joyDir = 0;                // -1 = walk backward, 0 = stop, +1 = walk forward
+volatile int joyTurn = 0;               // -1 = turn left, 0 = none, +1 = turn right
+bool walkPairToggle = false;
+bool joyWalking = false;                // true while a joystick walk is in progress
+int lastWalkDir = 1;
+float lastWalkScale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+float pitchZero = 0, rollZero = 0, filtPitch = 0, filtRoll = 0;
+unsigned long lastBalMs = 0;
+int lastWrittenF[4] = {0,0,0,0};
+int lastWrittenT[4] = {0,0,0,0};
+
+volatile bool pcaOk = false;
+volatile bool imuOk = false;
+volatile bool imuAt0x69 = false;
+volatile bool pcaWasOk = false;
+
+const char* ssid = "Robot";
+const char* password = "robot1234";
+WebServer server(80);
+DNSServer dnsServer;
+const byte DNS_PORT = 53;
+
+enum RobotCmd {
+  CMD_NONE, CMD_STAND, CMD_HALF_STAND, CMD_SIT, CMD_SIT2,
+  CMD_STAND2, CMD_STAND3, CMD_SQUAT, CMD_PUSHUP,
+  CMD_TOGGLE_BALANCE, CMD_WALK, CMD_TROT_SQUAT, CMD_CALIBRATE
+};
+
+volatile RobotCmd pendingCmd = CMD_NONE;
+volatile bool busy = false;
+volatile bool isBalancing = false;
+
+void refillAllChannels();
+
+void checkDevices() {
+  Wire.beginTransmission(0x40);
+  pcaOk = (Wire.endTransmission() == 0);
+  Wire.beginTransmission(0x68);
+  imuOk = (Wire.endTransmission() == 0);
+  if (!imuOk) {
+    Wire.beginTransmission(0x69);
+    imuAt0x69 = (Wire.endTransmission() == 0);
+  } else {
+    imuAt0x69 = false;
+  }
+  if (pcaOk && !pcaWasOk) {
+    pwm.begin();
+    pwm.setPWMFreq(50);
+    delay(20);
+    refillAllChannels();
+  }
+  pcaWasOk = pcaOk;
+}
+
+void refillAllChannels() {
+  for (int i = 0; i < 4; i++) {
+    pwm.setPWM(pinH[i], 0, SERVO_MIDDLE);
+    lastWrittenH[i] = SERVO_MIDDLE;
+    int f = constrain((int)curF[i], PULSE_MIN, PULSE_MAX);
+    pwm.setPWM(pinF[i], 0, f);
+    lastWrittenF[i] = f;
+    int t = constrain((int)curT[i], PULSE_MIN, PULSE_MAX);
+    pwm.setPWM(pinT[i], 0, t);
+    lastWrittenT[i] = t;
+  }
+}
+
+void calibrateLevel() {
+  float sp = 0, sr = 0;
+  int n = 60;
+  for (int i = 0; i < n; i++) {
+    sensors_event_t a, g, temp;
+    mpu.getEvent(&a, &g, &temp);
+    sp += atan2(-a.acceleration.x,
+                sqrt(a.acceleration.y*a.acceleration.y +
+                     a.acceleration.z*a.acceleration.z)) * 180.0 / PI;
+    sr += atan2(a.acceleration.y, a.acceleration.z) * 180.0 / PI;
+    delay(20);
+  }
+  pitchZero = sp / n;
+  rollZero  = sr / n;
+  filtPitch = pitchZero;
+  filtRoll  = rollZero;
+}
+
+void computeBalanceExt(float deadband, int ext[4]) {
+  sensors_event_t a, g, temp;
+  mpu.getEvent(&a, &g, &temp);
+  float pitch = atan2(-a.acceleration.x,
+                      sqrt(a.acceleration.y*a.acceleration.y +
+                           a.acceleration.z*a.acceleration.z)) * 180.0 / PI;
+  float roll  = atan2(a.acceleration.y, a.acceleration.z) * 180.0 / PI;
+  filtPitch = filtPitch * (1.0 - BAL_FILTER_ALPHA) + pitch * BAL_FILTER_ALPHA;
+  filtRoll  = filtRoll  * (1.0 - BAL_FILTER_ALPHA) + roll  * BAL_FILTER_ALPHA;
+  float pRaw = (filtPitch - pitchZero) * BAL_FLIP_PITCH;
+  float rRaw = (filtRoll  - rollZero)  * BAL_FLIP_ROLL;
+  if (fabs(pRaw) < deadband) pRaw = 0;
+  if (fabs(rRaw) < deadband) rRaw = 0;
+  int pitchAdj = (int)(pRaw * BAL_PITCH_GAIN);
+  int rollAdj  = (int)(rRaw * BAL_ROLL_GAIN);
+  ext[0] = pitchAdj + rollAdj;
+  ext[1] = pitchAdj - rollAdj;
+  ext[2] = -pitchAdj + rollAdj;
+  ext[3] = -pitchAdj - rollAdj;
+}
+
+void computeHipBalance(int hipOff[4]) {
+  for (int i = 0; i < 4; i++) hipOff[i] = 0;
+  float roll = filtRoll - rollZero;
+  if (fabs(roll) < HIP_DEADBAND) roll = 0;
+  int corr = constrain((int)(roll * HIP_ROLL_GAIN), -HIP_LIMIT, HIP_LIMIT);
+  hipOff[3] = HIP_DIR_BR * corr;
+}
+
+void getSwayOffset(float &swayF, float &swayT) {
+  if (!swayInitialized) { swayStartTime = millis(); swayInitialized = true; }
+  float t = (millis() - swayStartTime) / 1000.0f;
+  float phase = 2.0f * PI * SWAY_FREQUENCY_HZ * t;
+  swayF = sin(phase) * SWAY_AMPLITUDE_F;
+  swayT = sin(phase) * SWAY_AMPLITUDE_T;
+}
+
+void writePoseWithBalance(int baseF[4], int baseT[4],
+                          bool useBalance, float deadband,
+                          int threshold, bool force) {
+  int ext[4] = {0,0,0,0};
+  int hipOff[4] = {0,0,0,0};
+  float swayF = 0.0f, swayT = 0.0f;
+  if (useBalance) {
+    computeBalanceExt(deadband, ext);
+    computeHipBalance(hipOff);
+    getSwayOffset(swayF, swayT);
+  }
+
+  for (int i = 0; i < 4; i++) {
+    int cf = 0, ct = 0;
+    if (useBalance) {
+      cf = constrain(EXT_SIGN_F[i] * ext[i], -BAL_LIM_F[i], BAL_LIM_F[i]);
+      ct = constrain((int)(EXT_SIGN_T[i] * ext[i] * BAL_TIBIA_GAIN),
+                     -BAL_LIM_T[i], BAL_LIM_T[i]);
+      if (i == 0 || i == 2) cf += (int)swayF;
+      else                  cf -= (int)swayF;
+      ct += (int)swayT;
+    }
+    int f = constrain(baseF[i] + cf, PULSE_MIN, PULSE_MAX);
+    int t = constrain(baseT[i] + ct, PULSE_MIN, PULSE_MAX);
+    bool need = force || abs(f - lastWrittenF[i]) > threshold ||
+                        abs(t - lastWrittenT[i]) > threshold;
+    if (need) {
+      pwm.setPWM(pinF[i], 0, f);
+      pwm.setPWM(pinT[i], 0, t);
+      lastWrittenF[i] = f; lastWrittenT[i] = t;
+    }
+    int h = SERVO_MIDDLE;
+    if (useBalance && i == 3) h = constrain(SERVO_MIDDLE + hipOff[i], PULSE_MIN, PULSE_MAX);
+    if (force || abs(h - lastWrittenH[i]) > threshold) {
+      pwm.setPWM(pinH[i], 0, h);
+      lastWrittenH[i] = h;
+    }
+  }
+}
+
+void holdPosition() {
+  for (int i = 0; i < 4; i++) {
+    int f = constrain((int)curF[i], PULSE_MIN, PULSE_MAX);
+    int t = constrain((int)curT[i], PULSE_MIN, PULSE_MAX);
+    if (f != lastWrittenF[i]) {
+      pwm.setPWM(pinF[i], 0, f);
+      lastWrittenF[i] = f;
+    }
+    if (t != lastWrittenT[i]) {
+      pwm.setPWM(pinT[i], 0, t);
+      lastWrittenT[i] = t;
+    }
+    if (lastWrittenH[i] != SERVO_MIDDLE) {
+      pwm.setPWM(pinH[i], 0, SERVO_MIDDLE);
+      lastWrittenH[i] = SERVO_MIDDLE;
+    }
+  }
+}
+
+void moveTo(int targetF[4], int targetT[4], int steps) {
+  int startF[4], startT[4];
+  for (int i = 0; i < 4; i++) { startF[i] = curF[i]; startT[i] = curT[i]; }
+  for (int s = 0; s <= steps; s++) {
+    float r = (float)s / steps;
+    float smooth = (1.0 - cos(r * PI)) / 2.0;
+    for (int i = 0; i < 4; i++) {
+      curF[i] = startF[i] + (targetF[i] - startF[i]) * smooth;
+      curT[i] = startT[i] + (targetT[i] - startT[i]) * smooth;
+    }
+    holdPosition();
+    delay(3);
+  }
+}
+
+void moveLegTo(int leg, int targetF, int targetT, int steps) {
+  int startF = curF[leg], startT = curT[leg];
+  targetF = constrain(targetF, PULSE_MIN, PULSE_MAX);
+  targetT = constrain(targetT, PULSE_MIN, PULSE_MAX);
+  for (int s = 0; s <= steps; s++) {
+    float r = (float)s / steps;
+    float smooth = (1.0 - cos(r * PI)) / 2.0;
+    int f = (int)(startF + (targetF - startF) * smooth + 0.5);
+    int t = (int)(startT + (targetT - startT) * smooth + 0.5);
+    f = constrain(f, PULSE_MIN, PULSE_MAX); t = constrain(t, PULSE_MIN, PULSE_MAX);
+    pwm.setPWM(pinF[leg], 0, f);
+    pwm.setPWM(pinT[leg], 0, t);
+    curF[leg] = f; curT[leg] = t;
+    lastWrittenF[leg] = f; lastWrittenT[leg] = t;
+    delay(8);
+  }
+}
+
+void movePairToMs(int legA, int legB, int targetFA, int targetTA, int targetFB, int targetTB, int steps, int ms) {
+  int startFA = curF[legA], startTA = curT[legA];
+  int startFB = curF[legB], startTB = curT[legB];
+  targetFA = constrain(targetFA, PULSE_MIN, PULSE_MAX);
+  targetTA = constrain(targetTA, PULSE_MIN, PULSE_MAX);
+  targetFB = constrain(targetFB, PULSE_MIN, PULSE_MAX);
+  targetTB = constrain(targetTB, PULSE_MIN, PULSE_MAX);
+  for (int s = 0; s <= steps; s++) {
+    float r = (float)s / steps;
+    float smooth = (1.0 - cos(r * PI)) / 2.0;
+    int fa = (int)(startFA + (targetFA - startFA) * smooth + 0.5);
+    int ta = (int)(startTA + (targetTA - startTA) * smooth + 0.5);
+    int fb = (int)(startFB + (targetFB - startFB) * smooth + 0.5);
+    int tb = (int)(startTB + (targetTB - startTB) * smooth + 0.5);
+    fa = constrain(fa, PULSE_MIN, PULSE_MAX); ta = constrain(ta, PULSE_MIN, PULSE_MAX);
+    fb = constrain(fb, PULSE_MIN, PULSE_MAX); tb = constrain(tb, PULSE_MIN, PULSE_MAX);
+    pwm.setPWM(pinF[legA], 0, fa);
+    pwm.setPWM(pinT[legA], 0, ta);
+    pwm.setPWM(pinF[legB], 0, fb);
+    pwm.setPWM(pinT[legB], 0, tb);
+    curF[legA] = fa; curT[legA] = ta;
+    curF[legB] = fb; curT[legB] = tb;
+    lastWrittenF[legA] = fa; lastWrittenT[legA] = ta;
+    lastWrittenF[legB] = fb; lastWrittenT[legB] = tb;
+    delay(ms);
+  }
+}
+
+void movePairTo(int legA, int legB, int targetFA, int targetTA, int targetFB, int targetTB, int steps) {
+  movePairToMs(legA, legB, targetFA, targetTA, targetFB, targetTB, steps, 6);
+}
+
+void forceWrite(int targetF[4], int targetT[4]) {
+  for (int i = 0; i < 4; i++) { curF[i] = targetF[i]; curT[i] = targetT[i]; }
+  for (int rep = 0; rep < 15; rep++) { holdPosition(); delay(3); }
+}
+
+void forceChannel(int pin, int value, int reps) {
+  for (int r = 0; r < reps; r++) {
+    pwm.setPWM(pin, 0, constrain(value, PULSE_MIN, PULSE_MAX));
+    delay(5);
+  }
+}
+
+bool isAtStand() {
+  for (int i = 0; i < 4; i++)
+    if (abs(curF[i] - standF[i]) > 5 || abs(curT[i] - standT[i]) > 5) return false;
+  return true;
+}
+
+// Femurs and tibias move together. Front legs (0, 1) start first, back legs (2, 3) start STAND_BACK_DELAY steps later.
+void goStand() {
+  if (isAtStand()) { forceWrite(standF, standT); return; }
+
+  int startF[4], startT[4];
+  for (int i = 0; i < 4; i++) { startF[i] = curF[i]; startT[i] = curT[i]; }
+
+  int total = STAND_STEPS + STAND_BACK_DELAY;
+  for (int s = 0; s <= total; s++) {
+    for (int i = 0; i < 4; i++) {
+      int delaySteps = (i >= 2) ? STAND_BACK_DELAY : 0;
+      int ls = constrain(s - delaySteps, 0, STAND_STEPS);
+      float r = (float)ls / STAND_STEPS;
+      float smooth = (1.0 - cos(r * PI)) / 2.0;
+      curF[i] = startF[i] + (standF[i] - startF[i]) * smooth;
+      curT[i] = startT[i] + (standT[i] - startT[i]) * smooth;
+    }
+    holdPosition();
+    delay(3);
+  }
+
+  forceWrite(standF, standT);
+}
+
+void goHalfStand() {
+  moveTo(halfStandF, halfStandT, 45);
+  forceWrite(halfStandF, halfStandT);
+}
+
+void goSquat() {
+  bool atTarget = true;
+  for (int i = 0; i < 4; i++)
+    if (abs(curF[i] - squatF[i]) > 5 || abs(curT[i] - squatT[i]) > 5) atTarget = false;
+  if (atTarget) { forceWrite(squatF, squatT); return; }
+  moveTo(squatF, squatT, 40);
+  forceWrite(squatF, squatT);
+}
+
+void goSit() {
+  int tF[4] = { sitStandF[0], sitStandF[1], deepSquatF[2], deepSquatF[3] };
+  int tT[4] = { sitStandT[0], sitStandT[1], deepSquatT[2], deepSquatT[3] };
+  moveTo(tF, tT, 50);
+  forceWrite(tF, tT);
+}
+
+void goSit2() {
+  int tF[4] = { deepSquatF[0], deepSquatF[1], sitStandF[2], sitStandF[3] };
+  int tT[4] = { deepSquatT[0], deepSquatT[1], sitStandT[2], sitStandT[3] };
+  moveTo(tF, tT, 50);
+  forceWrite(tF, tT);
+}
+
+void goStand2() {
+  int tF[4], tT[4];
+  for (int i = 0; i < 4; i++) { tF[i] = curF[i]; tT[i] = curT[i]; }
+  tF[0] = standF[0]; tT[0] = standT[0];
+  tF[1] = standF[1]; tT[1] = standT[1];
+  moveTo(tF, tT, 30);
+  delay(300);
+  tF[2] = standF[2]; tT[2] = standT[2];
+  tF[3] = standF[3]; tT[3] = standT[3];
+  moveTo(tF, tT, 30);
+  forceWrite(standF, standT);
+}
+
+void goStand3() {
+  int tF[4], tT[4];
+  for (int i = 0; i < 4; i++) { tF[i] = curF[i]; tT[i] = curT[i]; }
+  tF[2] = standF[2]; tT[2] = standT[2];
+  tF[3] = standF[3]; tT[3] = standT[3];
+  moveTo(tF, tT, 30);
+  delay(600);
+  tF[0] = standF[0]; tT[0] = standT[0];
+  tF[1] = standF[1]; tT[1] = standT[1];
+  moveTo(tF, tT, 45);
+  forceChannel(pinT[0], standT[0], 100);
+  forceChannel(pinF[0], standF[0], 100);
+}
+
+void goPushUp() {
+  goSquat();
+  delay(200);
+  goStand();
+}
+
+void walkMoveLegOnly(int leg, int endF, int endT, int steps, int stepMs) {
+  int startF = curF[leg], startT = curT[leg];
+  endF = constrain(endF, PULSE_MIN, PULSE_MAX);
+  endT = constrain(endT, PULSE_MIN, PULSE_MAX);
+  for (int s = 0; s <= steps; s++) {
+    float r = (float)s / steps;
+    float smooth = (1.0 - cos(r * PI)) / 2.0;
+    int f = (int)(startF + (endF - startF) * smooth + 0.5);
+    int t = (int)(startT + (endT - startT) * smooth + 0.5);
+    pwm.setPWM(pinF[leg], 0, f);
+    pwm.setPWM(pinT[leg], 0, t);
+    curF[leg] = f; curT[leg] = t;
+    lastWrittenF[leg] = f; lastWrittenT[leg] = t;
+    delay(stepMs);
+  }
+}
+
+void walkLiftReachExtend(int leg) {
+  bool isLeft = (leg == 0 || leg == 2);
+  int liftAmount = walkLiftT[leg];
+  int tLift   = (isLeft ? -1 : +1) * liftAmount;
+  int fFwd    = (isLeft ? -1 : +1) * W_REACH_F;
+  int tExtend = (isLeft ? +1 : -1) * W_EXTEND_T;
+  int baseF   = standF[leg], baseT = standT[leg];
+  int combinedSteps = W_LIFT_STEPS + W_FEMUR_STEPS;
+  int combinedMs    = (W_LIFT_MS + W_FEMUR_MS) / 2;
+  for (int s = 0; s <= combinedSteps; s++) {
+    float r = (float)s / combinedSteps;
+    float smooth = (1.0 - cos(r * PI)) / 2.0;
+    int f = (int)(baseF + fFwd  * smooth + 0.5);
+    int t = (int)(baseT + tLift * smooth + 0.5);
+    f = constrain(f, PULSE_MIN, PULSE_MAX); t = constrain(t, PULSE_MIN, PULSE_MAX);
+    pwm.setPWM(pinF[leg], 0, f); pwm.setPWM(pinT[leg], 0, t);
+    curF[leg] = f; curT[leg] = t;
+    lastWrittenF[leg] = f; lastWrittenT[leg] = t;
+    delay(combinedMs);
+  }
+  walkMoveLegOnly(leg, baseF + fFwd, baseT + tExtend, W_EXTEND_STEPS, W_EXTEND_MS);
+}
+
+// dirA / dirB: +1 = step forward, -1 = step backward
+// scaleA / scaleB: step size multiplier (used for turning, 1.0 = normal)
+// finalStep: true = femur ends exactly at standing, false = femur ends a bit past standing
+void walkPairStep(int legA, int legB, const int baseF[4], const int baseT[4],
+                  int dirA, int dirB, float scaleA = 1.0f, float scaleB = 1.0f,
+                  bool finalStep = false) {
+  bool isALeft = (legA == 0 || legA == 2);
+  bool isBLeft = (legB == 0 || legB == 2);
+
+  // Phase A: lift (femur + tibia to squat pose); back right femur turns clockwise more (lower pulse)
+  int liftFA = trotSquatF[legA] - (legA == 3 ? WALK_BR_FEMUR_EXTRA : 0);
+  int liftFB = trotSquatF[legB] - (legB == 3 ? WALK_BR_FEMUR_EXTRA : 0);
+  movePairTo(legA, legB, liftFA, trotSquatT[legA],
+             liftFB, trotSquatT[legB], WALK_SQUAT_STEPS);
+
+  // Phase B: tibia down to base + femur goes forward (past base) or, backward, retracts
+  // from the squat femur position by WALK_BACK_SCALE of the forward distance
+  int ovA = (int)(WALK_FEMUR_OVERSHOOT * WALK_STRIDE_SCALE[legA] * scaleA + 0.5f);
+  int ovB = (int)(WALK_FEMUR_OVERSHOOT * WALK_STRIDE_SCALE[legB] * scaleB + 0.5f);
+  int fwdA_F = baseF[legA] + (isALeft ? -1 : +1) * ovA;
+  int fwdB_F = baseF[legB] + (isBLeft ? -1 : +1) * ovB;
+  int extA_F = (dirA >= 0) ? fwdA_F : (liftFA + (int)((liftFA - fwdA_F) * WALK_BACK_SCALE));
+  int extB_F = (dirB >= 0) ? fwdB_F : (liftFB + (int)((liftFB - fwdB_F) * WALK_BACK_SCALE));
+  movePairTo(legA, legB, extA_F, baseT[legA], extB_F, baseT[legB], WALK_STAND_STEPS);
+
+  // Phase C: femur goes back past standing (mirrored and reduced when walking backward),
+  // or exactly to standing on the final step
+  int pastA = 0, pastB = 0;
+  if (!finalStep) {
+    float bsA = (dirA >= 0) ? 1.0f : WALK_BACK_SCALE;
+    float bsB = (dirB >= 0) ? 1.0f : WALK_BACK_SCALE;
+    int pA = (int)(WALK_FEMUR_BACK_PAST * scaleA * bsA + 0.5f);
+    int pB = (int)(WALK_FEMUR_BACK_PAST * scaleB * bsB + 0.5f);
+    pastA = (dirA >= 0 ? 1 : -1) * (isALeft ? +1 : -1) * pA;
+    pastB = (dirB >= 0 ? 1 : -1) * (isBLeft ? +1 : -1) * pB;
+  }
+  movePairTo(legA, legB, baseF[legA] + pastA, baseT[legA],
+             baseF[legB] + pastB, baseT[legB], WALK_FEMUR_BACK_STEPS);
+}
+
+void walkCrawl2LegOnce() {
+  int walkBaseF[4], walkBaseT[4];
+  for (int i = 0; i < 4; i++) { walkBaseF[i] = curF[i]; walkBaseT[i] = curT[i]; }
+
+  for (int cycle = 0; cycle < WALK_CYCLES; cycle++) {
+    bool last = (cycle == WALK_CYCLES - 1);
+    walkPairStep(1, 2, walkBaseF, walkBaseT, 1, 1, 1.0f, 1.0f, last);
+    walkPairStep(0, 3, walkBaseF, walkBaseT, 1, 1, 1.0f, 1.0f, last);
+  }
+  forceWrite(walkBaseF, walkBaseT);
+}
+
+// One pair step per call, repeated by robotTask while the joystick is held.
+// When the joystick is released, one more step per pair runs with the femur going straight to standing.
+void walkJoystickStep() {
+  int dir = joyDir;
+  int turn = joyTurn;
+
+  if (dir == 0 && turn == 0) {
+    if (joyWalking) {
+      walkPairStep(1, 2, standF, standT, lastWalkDir, lastWalkDir, lastWalkScale[1], lastWalkScale[2], true);
+      walkPairStep(0, 3, standF, standT, lastWalkDir, lastWalkDir, lastWalkScale[0], lastWalkScale[3], true);
+      joyWalking = false;
+      walkPairToggle = false;
+    }
+    return;
+  }
+
+  // Turning: everything walks forward, the inside legs just take smaller steps (no hip servos needed)
+  int walkDir = (turn != 0) ? 1 : dir;
+  float s[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  if (turn < 0) { s[0] = TURN_INNER_SCALE; s[2] = TURN_INNER_SCALE; }   // turn left: left legs small
+  if (turn > 0) { s[1] = TURN_INNER_SCALE; s[3] = TURN_INNER_SCALE; }   // turn right: right legs small
+
+  if (!joyWalking) {
+    if (!isAtStand()) goStand();
+    joyWalking = true;
+    walkPairToggle = false;
+  }
+  lastWalkDir = walkDir;
+  for (int i = 0; i < 4; i++) lastWalkScale[i] = s[i];
+
+  if (!walkPairToggle) walkPairStep(1, 2, standF, standT, walkDir, walkDir, s[1], s[2], false);
+  else                 walkPairStep(0, 3, standF, standT, walkDir, walkDir, s[0], s[3], false);
+  walkPairToggle = !walkPairToggle;
+}
+
+void goTrotSquat() {
+  goStand();
+  delay(150);
+  const int TS_STEPS = 14;
+  for (int i = 0; i < 3; i++) {
+    movePairTo(1, 2, trotSquatF[1], trotSquatT[1], trotSquatF[2], trotSquatT[2], TS_STEPS);
+    movePairTo(1, 2, standF[1], standT[1], standF[2], standT[2], TS_STEPS);
+    movePairTo(0, 3, trotSquatF[0], trotSquatT[0], trotSquatF[3], trotSquatT[3], TS_STEPS);
+    movePairTo(0, 3, standF[0], standT[0], standF[3], standT[3], TS_STEPS);
+  }
+  goStand();
+}
+
+void toggleLegLift(int leg) {
+  if (leg < 0 || leg > 3) return;
+  legLifted[leg] = !legLifted[leg];
+  bool isL = (leg == 0 || leg == 2);
+  int liftAmount = walkLiftT[leg];
+  int targetF, targetT;
+  if (legLifted[leg]) {
+    targetF = standF[leg] + ((isL ? -1 : +1) * W_REACH_F);
+    targetT = standT[leg] + ((isL ? -1 : +1) * liftAmount);
+  } else {
+    targetF = standF[leg];
+    targetT = standT[leg];
+  }
+  moveLegTo(leg, targetF, targetT, 20);
+}
+
+void walkSingleLeg(int leg) {
+  if (leg < 0 || leg > 3) return;
+  if (legLifted[leg]) legLifted[leg] = false;
+  if (abs(curF[leg] - standF[leg]) > 5 || abs(curT[leg] - standT[leg]) > 5) {
+    moveLegTo(leg, standF[leg], standT[leg], 12);
+  }
+  walkLiftReachExtend(leg);
+  walkMoveLegOnly(leg, curF[leg], standT[leg], W_RETURN_STEPS, W_RETURN_MS);
+  walkMoveLegOnly(leg, standF[leg], curT[leg], W_RETURN_STEPS, W_RETURN_MS);
+}
+
+String makePage() {
+  String page = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Robot</title>
+  <style>
+    body { font-family: Arial; text-align: center; margin-top: 12px; background: #f4f4f9;}
+    .status-panel { background: #1a1a2e; color: white; border-radius: 12px; padding: 14px; max-width: 420px; margin: 0 auto 12px; text-align: left; font-family: monospace; font-size: 14px; }
+    .status-row { display: flex; align-items: center; padding: 6px 0; border-bottom: 1px solid #333; }
+    .status-row:last-child { border-bottom: none; }
+    .dot { width: 16px; height: 16px; border-radius: 50%; display: inline-block; margin-right: 10px; }
+    .dot.green { background: #00e676; box-shadow: 0 0 8px #00e676; }
+    .dot.red { background: #f44336; box-shadow: 0 0 8px #f44336; }
+    .dot.orange { background: #ff9800; box-shadow: 0 0 8px #ff9800; }
+    .status-label { flex: 1; }
+    .test-btn { background: #6c757d; color: white; border: none; padding: 8px 14px; border-radius: 6px; font-size: 12px; font-weight: bold; cursor: pointer; }
+    .test-btn:active { background: #555; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 15px; max-width: 420px; margin: auto; }
+    .full-width { grid-column: span 2; }
+    button { font-size: 15px; padding: 14px; border-radius: 10px; border: none; background: #007BFF; color: white; font-weight: bold; cursor: pointer; }
+    button:active { background-color: #0056b3; transform: scale(0.95); }
+    .btn-stand { background: #28a745; }
+    .btn-sit { background: #ffc107; color: black;} .btn-squat { background: #dc3545; }
+    .btn-pushup { background: #6f42c1; } .btn-cal { background: #17a2b8; }
+    .btn-half { background: #6fbf3f; }
+    .btn-lift { background: #d63384; }
+    .btn-walk1 { background: #0d6efd; }
+    .btn-trotsquat { background: #8b00ff; }
+    .panel { background: white; padding: 12px; border-radius: 10px; max-width: 420px; margin: 10px auto; text-align: left; }
+    .panel h3 { margin: 0 0 10px 0; font-size: 15px; }
+    .panel button { padding: 10px; font-size: 14px; }
+    #joypad { width: 160px; height: 160px; background: #eee; border-radius: 50%; margin: 10px auto; position: relative; touch-action: none; box-shadow: inset 0 0 20px rgba(0,0,0,0.1); }
+    #joyknob { width: 60px; height: 60px; background: #007BFF; border-radius: 50%; position: absolute; left: 50px; top: 50px; touch-action: none; pointer-events: none; box-shadow: 0 2px 10px rgba(0,0,0,0.3); }
+    .status { margin-top: 20px; font-size: 18px; font-weight: bold; background: white; padding: 10px; border-radius: 8px; display: inline-block; color: #d9534f;}
+  </style>
+</head>
+<body>
+  <h1>Robot</h1>
+
+  <div class="status-panel">
+    <div class="status-row">
+      <span class="dot red" id="pca-dot"></span>
+      <span class="status-label" id="pca-text">PCA9685 (SDA/SCL)</span>
+    </div>
+    <div class="status-row">
+      <span class="dot red" id="imu-dot"></span>
+      <span class="status-label" id="imu-text">MPU6050 (SDA/SCL/AD0)</span>
+    </div>
+    <div class="status-row">
+      <span class="dot" id="pwr-dot" style="background:#666;"></span>
+      <span class="status-label" id="pwr-text">Servo Power (V+ rail)</span>
+      <button class="test-btn" onclick="servoTest()">Test pulse</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>Walking Joystick</h3>
+    <div id="joypad"><div id="joyknob"></div></div>
+    <div style="text-align:center; font-size:12px; color:#666;">&uarr; forward &middot; &darr; backward &middot; &larr; turn left &middot; &rarr; turn right</div>
+  </div>
+
+  <div class="panel">
+    <h3>Lift One Leg</h3>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <button class="btn-lift" onclick="liftLeg(0)">Lift FL</button>
+      <button class="btn-lift" onclick="liftLeg(1)">Lift FR</button>
+      <button class="btn-lift" onclick="liftLeg(2)">Lift BL</button>
+      <button class="btn-lift" onclick="liftLeg(3)">Lift BR</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>Walk One Leg Once</h3>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <button class="btn-walk1" onclick="walkLeg(0)">Walk FL</button>
+      <button class="btn-walk1" onclick="walkLeg(1)">Walk FR</button>
+      <button class="btn-walk1" onclick="walkLeg(2)">Walk BL</button>
+      <button class="btn-walk1" onclick="walkLeg(3)">Walk BR</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <button class="full-width btn-squat" onclick="sendCmd('squat')">Squat</button>
+    <button class="full-width btn-stand" onclick="sendCmd('stand')">Stand</button>
+    <button class="full-width btn-half" onclick="sendCmd('halfstand')">Half Stand</button>
+    <button class="full-width btn-stand" onclick="sendCmd('walk')">Walk</button>
+    <button class="full-width btn-trotsquat" onclick="sendCmd('trotsquat')">Trot Squat</button>
+    <button class="full-width btn-pushup" onclick="sendCmd('pushup')">Push Up</button>
+    <button class="full-width btn-pushup" onclick="sendCmd('balance')">Balance</button>
+    <button class="full-width btn-cal" onclick="sendCmd('calibrate')">Calibrate</button>
+    <button class="btn-sit" onclick="sendCmd('sit')">Sit F</button>
+    <button class="btn-sit" onclick="sendCmd('sit2')">Sit B</button>
+    <button class="btn-stand" onclick="sendCmd('stand2')">Stand2</button>
+    <button class="btn-stand" onclick="sendCmd('stand3')">Stand3</button>
+  </div>
+  <div id="status" class="status">Ready</div>
+  <script>
+    function sendCmd(c){document.getElementById('status').innerText='Moving...';
+      fetch('/'+c+'?t='+Date.now()).then(()=>setTimeout(()=>document.getElementById('status').innerText='Ready',8000));}
+    function liftLeg(i){
+      document.getElementById('status').innerText='Toggling lift leg ' + i + '...';
+      fetch('/liftleg?i='+i+'&t='+Date.now()).then(()=>setTimeout(()=>document.getElementById('status').innerText='Ready',2500));
+    }
+    function walkLeg(i){
+      document.getElementById('status').innerText='Walking leg ' + i + '...';
+      fetch('/walkleg?i='+i+'&t='+Date.now()).then(()=>setTimeout(()=>document.getElementById('status').innerText='Ready',3000));
+    }
+
+    function updateStatus() {
+      fetch('/status?t=' + Date.now())
+        .then(r => r.json())
+        .then(d => {
+          var pcaDot = document.getElementById('pca-dot');
+          var pcaTxt = document.getElementById('pca-text');
+          if (d.pca) {
+            pcaDot.className = 'dot green';
+            pcaTxt.innerText = 'PCA9685 (SDA/SCL) — OK';
+          } else {
+            pcaDot.className = 'dot red';
+            pcaTxt.innerText = 'PCA9685 — NO I2C (check SDA/SCL/VCC/GND)';
+          }
+          var imuDot = document.getElementById('imu-dot');
+          var imuTxt = document.getElementById('imu-text');
+          if (d.imu) {
+            imuDot.className = 'dot green';
+            imuTxt.innerText = 'MPU6050 (SDA/SCL/AD0) — OK';
+          } else if (d.imu_ad0_high) {
+            imuDot.className = 'dot orange';
+            imuTxt.innerText = 'MPU6050 — AD0 is HIGH (connect AD0→GND)';
+          } else {
+            imuDot.className = 'dot red';
+            imuTxt.innerText = 'MPU6050 — NO I2C (check SDA/SCL/VCC/GND)';
+          }
+        })
+        .catch(() => {});
+    }
+    setInterval(updateStatus, 1000);
+    updateStatus();
+
+    function servoTest() {
+      document.getElementById('pwr-text').innerText = 'Servo Power — pulsing CH1... watch servo';
+      document.getElementById('pwr-dot').style.background = '#ff9800';
+      fetch('/servotest?t=' + Date.now()).then(() => {
+        setTimeout(() => {
+          document.getElementById('pwr-dot').style.background = '#666';
+          document.getElementById('pwr-text').innerText = 'Servo Power (V+ rail) — did servo twitch?';
+        }, 3000);
+      });
+    }
+
+    (function(){
+      var pad = document.getElementById('joypad');
+      var knob = document.getElementById('joyknob');
+      var active = false;
+      var lastDir = 0, lastTurn = 0;
+      function getCenter() {
+        var r = pad.getBoundingClientRect();
+        return { x: r.left + r.width/2, y: r.top + r.height/2 };
+      }
+      function sendDir(d, r) {
+        if (d === lastDir && r === lastTurn) return;
+        lastDir = d; lastTurn = r;
+        fetch('/joystick?d=' + d + '&r=' + r + '&t=' + Date.now());
+      }
+      function moveKnob(cx, cy) {
+        var c = getCenter();
+        var dx = cx - c.x;
+        var dy = cy - c.y;
+        var maxR = 50;
+        var dist = Math.sqrt(dx*dx + dy*dy);
+        if (dist > maxR) { dx = dx * maxR / dist; dy = dy * maxR / dist; }
+        knob.style.left = (80 - 30 + dx) + 'px';
+        knob.style.top  = (80 - 30 + dy) + 'px';
+        var xPct = Math.round(dx / maxR * 100);
+        var yPct = Math.round(-dy / maxR * 100);
+        var d = 0, r = 0;
+        if (Math.abs(yPct) >= Math.abs(xPct)) {
+          if (yPct > 30) d = 1; else if (yPct < -30) d = -1;
+        } else {
+          if (xPct > 30) r = 1; else if (xPct < -30) r = -1;
+        }
+        sendDir(d, r);
+      }
+      function resetKnob() {
+        knob.style.left = '50px';
+        knob.style.top  = '50px';
+        sendDir(0, 0);
+      }
+      pad.addEventListener('pointerdown', function(e){ active = true; pad.setPointerCapture(e.pointerId); moveKnob(e.clientX, e.clientY); });
+      pad.addEventListener('pointermove', function(e){ if (active) moveKnob(e.clientX, e.clientY); });
+      pad.addEventListener('pointerup',   function(){ active = false; resetKnob(); });
+      pad.addEventListener('pointercancel',function(){ active = false; resetKnob(); });
+      pad.addEventListener('pointerleave', function(){ if (active) { active = false; resetKnob(); } });
+    })();
+  </script>
+</body>
+</html>
+)rawliteral";
+  return page;
+}
+
+void webTask(void *param) {
+  for(;;) {
+    dnsServer.processNextRequest();
+    server.handleClient();
+    vTaskDelay(5 / portTICK_PERIOD_MS);
+  }
+}
+
+void robotTask(void *param) {
+  unsigned long lastDeviceCheck = 0;
+  unsigned long lastBlink = 0;
+  bool blinkState = false;
+
+  for (;;) {
+    if (millis() - lastBlink > 500) {
+      lastBlink = millis();
+      blinkState = !blinkState;
+      digitalWrite(2, blinkState);
+    }
+
+    if (millis() - lastDeviceCheck > 500) {
+      lastDeviceCheck = millis();
+      checkDevices();
+    }
+
+    if (pendingLegLift >= 0 && !busy) {
+      busy = true;
+      int leg = pendingLegLift;
+      pendingLegLift = -1;
+      toggleLegLift(leg);
+      busy = false;
+    }
+    if (pendingLegWalk >= 0 && !busy) {
+      busy = true;
+      int leg = pendingLegWalk;
+      pendingLegWalk = -1;
+      walkSingleLeg(leg);
+      busy = false;
+    }
+    RobotCmd cmd = pendingCmd;
+    if (cmd != CMD_NONE && !busy) {
+      busy = true;
+      pendingCmd = CMD_NONE;
+      if      (cmd == CMD_STAND)        goStand();
+      else if (cmd == CMD_HALF_STAND)   goHalfStand();
+      else if (cmd == CMD_SIT)          goSit();
+      else if (cmd == CMD_SIT2)         goSit2();
+      else if (cmd == CMD_STAND2)       goStand2();
+      else if (cmd == CMD_STAND3)       goStand3();
+      else if (cmd == CMD_SQUAT)        goSquat();
+      else if (cmd == CMD_PUSHUP)       goPushUp();
+      else if (cmd == CMD_WALK)         walkCrawl2LegOnce();
+      else if (cmd == CMD_TROT_SQUAT)   goTrotSquat();
+      else if (cmd == CMD_CALIBRATE)    calibrateLevel();
+      else if (cmd == CMD_TOGGLE_BALANCE) {
+        isBalancing = !isBalancing;
+        if (isBalancing) {
+          swayInitialized = false;
+          forceWrite(curF, curT);
+        }
+      }
+      busy = false;
+    }
+    if (!busy && (joyDir != 0 || joyTurn != 0 || joyWalking)) {
+      busy = true;
+      walkJoystickStep();
+      busy = false;
+    }
+    if (!busy) {
+      if (isBalancing) {
+        if (millis() - lastBalMs >= BAL_UPDATE_MS) {
+          lastBalMs = millis();
+          writePoseWithBalance(curF, curT, true, BAL_IDLE_DEADBAND, BAL_IDLE_THRESHOLD, false);
+        }
+      } else {
+        holdPosition();
+      }
+    }
+    vTaskDelay(20 / portTICK_PERIOD_MS);
+  }
+}
+
+void setup() {
+  pinMode(2, OUTPUT);
+  digitalWrite(2, HIGH);
+
+  Serial.begin(115200);
+  delay(500);
+  Serial.println("\n=== BOOT ===");
+
+  Wire.begin(21, 22);
+  Wire.setClock(100000);
+  delay(200);
+  Serial.println("[1] I2C ready");
+
+  pwm.begin();
+  pwm.setPWMFreq(50);
+  delay(50);
+  Serial.println("[2] PCA begin");
+
+  Wire.beginTransmission(0x40);
+  Wire.write(0x00); Wire.write(0x00);
+  Wire.endTransmission();
+  delay(5);
+  Wire.beginTransmission(0x40);
+  Wire.write(0x00); Wire.write(0xA0);
+  Wire.endTransmission();
+  delay(50);
+  Serial.println("[3] PCA woke");
+
+  for (int i = 0; i < 16; i++) pwm.setPWM(i, 0, 0);
+  delay(100);
+  Serial.println("[4] boot pulse");
+
+  for (int i = 0; i < 4; i++) { curF[i] = squatF[i]; curT[i] = squatT[i]; }
+  refillAllChannels();
+  delay(100);
+  refillAllChannels();
+  Serial.println("[5] squat pose written");
+
+  if (mpu.begin()) {
+    mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
+    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+    calibrateLevel();
+    Serial.println("[6] MPU OK");
+  } else {
+    Serial.println("[6] MPU FAILED (balance disabled)");
+  }
+
+  checkDevices();
+  Serial.printf("[7] PCA=%d IMU=%d AD0_HIGH=%d\n", pcaOk, imuOk, imuAt0x69);
+
+  WiFi.softAP(ssid, password, 1, 0, 4);
+  WiFi.setSleep(false);
+  dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+  Serial.printf("[8] WiFi up: %s\n", WiFi.softAPIP().toString().c_str());
+
+  server.on("/", []() { server.send(200, "text/html", makePage()); });
+  server.on("/status", []() {
+    String s = "{\"pca\":";
+    s += pcaOk ? "true" : "false";
+    s += ",\"imu\":";
+    s += imuOk ? "true" : "false";
+    s += ",\"imu_ad0_high\":";
+    s += imuAt0x69 ? "true" : "false";
+    s += "}";
+    server.send(200, "application/json", s);
+  });
+  server.on("/servotest", []() {
+    pwm.setPWM(1, 0, 550); delay(800);
+    pwm.setPWM(1, 0, 250); delay(800);
+    pwm.setPWM(1, 0, 400); delay(200);
+    server.send(200, "text/plain", "OK");
+  });
+  server.on("/stand", []() { pendingCmd = CMD_STAND; server.send(200, "text/plain", "OK"); });
+  server.on("/halfstand", []() { pendingCmd = CMD_HALF_STAND; server.send(200, "text/plain", "OK"); });
+  server.on("/sit", []() { pendingCmd = CMD_SIT; server.send(200, "text/plain", "OK"); });
+  server.on("/sit2", []() { pendingCmd = CMD_SIT2; server.send(200, "text/plain", "OK"); });
+  server.on("/stand2", []() { pendingCmd = CMD_STAND2; server.send(200, "text/plain", "OK"); });
+  server.on("/stand3", []() { pendingCmd = CMD_STAND3; server.send(200, "text/plain", "OK"); });
+  server.on("/squat", []() { pendingCmd = CMD_SQUAT; server.send(200, "text/plain", "OK"); });
+  server.on("/pushup", []() { pendingCmd = CMD_PUSHUP; server.send(200, "text/plain", "OK"); });
+  server.on("/balance", []() { pendingCmd = CMD_TOGGLE_BALANCE; server.send(200, "text/plain", "OK"); });
+  server.on("/walk", []() { pendingCmd = CMD_WALK; server.send(200, "text/plain", "OK"); });
+  server.on("/trotsquat", []() { pendingCmd = CMD_TROT_SQUAT; server.send(200, "text/plain", "OK"); });
+  server.on("/calibrate", []() { pendingCmd = CMD_CALIBRATE; server.send(200, "text/plain", "OK"); });
+  server.on("/liftleg", []() {
+    int i = server.arg("i").toInt();
+    if (i >= 0 && i < 4) pendingLegLift = i;
+    server.send(200, "text/plain", "OK");
+  });
+  server.on("/walkleg", []() {
+    int i = server.arg("i").toInt();
+    if (i >= 0 && i < 4) pendingLegWalk = i;
+    server.send(200, "text/plain", "OK");
+  });
+  server.on("/joystick", []() {
+    joyDir  = constrain(server.arg("d").toInt(), -1, 1);
+    joyTurn = constrain(server.arg("r").toInt(), -1, 1);
+    server.send(200, "text/plain", "OK");
+  });
+  server.onNotFound([]() { server.sendHeader("Location", "http://192.168.4.1/", true); server.send(302, "text/plain", ""); });
+  server.begin();
+  Serial.println("[9] HTTP up");
+
+  xTaskCreatePinnedToCore(webTask, "webTask", 10000, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(robotTask, "robotTask", 10000, NULL, 1, NULL, 1);
+
+  Serial.println("=== READY ===");
+}
+
+void loop() { delay(1000); }
